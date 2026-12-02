@@ -1,0 +1,22 @@
+name: Desktop handbook build tools
+on:
+  push:
+    branches: [einarbeitungsapp-build-tools]
+permissions:
+  contents: read
+jobs:
+  nsis:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Fetch distribution packages
+        run: |
+          sudo apt-get update -qq
+          apt-get download nsis nsis-common
+          mkdir nsis-tools
+          for package in *.deb; do dpkg-deb -x "$package" nsis-tools; done
+          tar -czf nsis-tools.tar.gz -C nsis-tools usr/bin/makensis usr/share/nsis
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nsis-tools
+          path: nsis-tools.tar.gz
+          retention-days: 1
