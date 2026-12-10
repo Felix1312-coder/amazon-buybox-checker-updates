@@ -47,6 +47,21 @@ jobs:
             if ($page.StatusCode -ne 200 -or $page.Content -notmatch 'Preisradar') { throw 'Startseite fehlt' }
             $state = Invoke-RestMethod "$base/api/state" -WebSession $browser
             if ($state.version -ne $release.version) { throw 'Falsche App-Version' }
+            $edge = Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'
+            if (!(Test-Path -LiteralPath $edge)) { $edge = Join-Path $env:ProgramFiles 'Microsoft\Edge\Application\msedge.exe' }
+            $htmlPath = Join-Path $env:RUNNER_TEMP 'preisradar-render.html'
+            $edgeProfile = Join-Path $env:RUNNER_TEMP 'preisradar-edge-smoke'
+            $edgeArgs = @('--headless=new', '--disable-gpu', '--no-first-run', '--disable-extensions', '--no-default-browser-check',
+              "--user-data-dir=`"$edgeProfile`"", '--dump-dom', '--virtual-time-budget=12000', "$base/start/$($session.token)")
+            $headless = Start-Process -FilePath $edge -ArgumentList $edgeArgs -RedirectStandardOutput $htmlPath -PassThru
+            if (!$headless.WaitForExit(45000)) {
+              taskkill.exe /PID $headless.Id /T /F | Out-Null
+              throw 'Erster Seitenaufbau in Edge hängt'
+            }
+            $rendered = Get-Content -LiteralPath $htmlPath -Raw
+            if (!$rendered -or !$rendered.Contains("Preisradar · Version $($release.version)")) {
+              throw 'Edge hat die Startseite beim Öffnen nicht mit Daten des Diensts befüllt'
+            }
             $args2 = @{ Uri = "$base/api/asins"; Method='Post'; ContentType='application/json'; WebSession=$browser; Body='{"asins":["B00Z59QHVM"]}' }
             $saved = Invoke-RestMethod @args2
             if ($saved.asins[0] -ne 'B00Z59QHVM') { throw 'Speichern fehlgeschlagen' }
@@ -78,15 +93,30 @@ jobs:
             if ($disabled.startup.enabled -ne $false -or (Get-PreisradarRunEntry)) { throw 'Anmeldeeintrag blieb aktiv' }
             $monitor = (Invoke-RestMethod "$base/api/state" -WebSession $browser).monitor
             if ($monitor.enabled -ne $false) { throw 'Anmeldestart hat die Dauerprüfung unerwartet aktiviert' }
-            taskkill.exe /PID $first.Id /T /F | Out-Null
-            if (!$first.WaitForExit(20000)) { throw 'Erster Testprozess läuft weiter' }
+            # Reproduce browser suspension beyond the former 135-second service timeout.
+            Start-Sleep -Seconds 142
+            $idle = Invoke-RestMethod "$base/api/state?compact=1" -WebSession $browser
+            if ($idle.asins[0] -ne 'B00Z59QHVM' -or $idle.monitor.enabled) { throw 'Verbindung nach Inaktivität verloren' }
+            $quitArgs = @{ Uri = "$base/api/quit"; Method='Post'; ContentType='application/json'; WebSession=$browser; Body='{}' }
+            $null = Invoke-RestMethod @quitArgs
+            if (!$first.WaitForExit(20000) -or $first.ExitCode -ne 0) { throw 'Beenden fehlgeschlagen' }
+            $child = Start-Process $exe -ArgumentList '--no-browser' -PassThru
+            $resumed = $null
+            for ($n = 0; $n -lt 80 -and !$resumed; $n++) {
+              if ($child.HasExited) { throw 'Neustart vor dem Wiederverbinden beendet' }
+              try { $resumed = Invoke-RestMethod "$base/api/state?compact=1" -WebSession $browser -TimeoutSec 2 }
+              catch { Start-Sleep -Milliseconds 250 }
+            }
+            if (!$resumed -or $resumed.asins[0] -ne 'B00Z59QHVM') { throw 'Vorhandenes Fenster nach Neustart getrennt' }
+            $null = Invoke-RestMethod @quitArgs
+            if (!$child.WaitForExit(20000)) { throw 'Zweiter Testprozess läuft weiter' }
             Remove-Item -LiteralPath $sessionPath -ErrorAction SilentlyContinue
             Remove-Item Env:\PREISRADAR_DATA_DIR
             $child = Start-Process $stable -ArgumentList '--background' -PassThru
             if (!$child.WaitForExit(30000) -or $child.ExitCode -ne 0 -or (Test-Path $sessionPath)) {
               throw 'Deaktivierte Dauerprüfung startete beim Windows-Anmeldestart erneut'
             }
-            Write-Output "Version $($release.version): EXE und Oberfläche gestartet, ASIN gespeichert, Autostart registriert und entfernt, zweiter Start und deaktivierte Dauerprüfung geprüft."
+            Write-Output "EXE $($release.version) blieb nach 142 Sekunden ohne Browseranfragen erreichbar. Das bestehende Fenster konnte die gespeicherte ASIN nach dem Neustart wieder lesen."
           } finally {
             if ($child -and !$child.HasExited) { taskkill.exe /PID $child.Id /T /F | Out-Null }
             if (!$first.HasExited) { taskkill.exe /PID $first.Id /T /F | Out-Null }
