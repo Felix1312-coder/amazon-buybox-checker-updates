@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           sparse-checkout: preisradar
-      - name: EXE prüfen, zweimal starten und lokale Oberfläche testen
+      - name: EXE, Anmeldestart und Wiederverwendung des Hintergrunddiensts prüfen
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -25,6 +25,14 @@ jobs:
           if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne $release.sha256) { throw 'Prüfsumme falsch' }
           if ((Get-Item $exe).Length -ne $release.size) { throw 'Dateigröße falsch' }
           $env:PREISRADAR_DATA_DIR = Join-Path $env:RUNNER_TEMP "preisradar-$env:GITHUB_RUN_ID"
+          $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          $entryName = 'Beurer Preisradar'
+          function Get-PreisradarRunEntry {
+            [Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run', $entryName, $null)
+          }
+          if (Get-PreisradarRunEntry) { throw 'Testprofil enthält bereits einen Preisradar-Autostart' }
+          $writtenEntry = $null
+          $child = $null
           $first = Start-Process $exe -ArgumentList '--no-browser' -PassThru
           try {
             $sessionPath = Join-Path $env:PREISRADAR_DATA_DIR 'session.json'
@@ -42,11 +50,47 @@ jobs:
             $args2 = @{ Uri = "$base/api/asins"; Method='Post'; ContentType='application/json'; WebSession=$browser; Body='{"asins":["B00Z59QHVM"]}' }
             $saved = Invoke-RestMethod @args2
             if ($saved.asins[0] -ne 'B00Z59QHVM') { throw 'Speichern fehlgeschlagen' }
-            $again = Start-Process $exe -ArgumentList '--no-browser' -PassThru
-            if (!$again.WaitForExit(20000) -or $again.ExitCode -ne 0) { throw 'Zweiter Start fehlgeschlagen' }
+            if ($state.monitor.enabled -ne $false -or $state.startup.enabled -ne $false -or $state.startup.supported -ne $true) {
+              throw 'Unerwartete Vorgaben für Windows-Anmeldestart oder Dauerprüfung'
+            }
+            $startupArgs = @{ Uri = "$base/api/startup"; Method='Post'; ContentType='application/json'; WebSession=$browser }
+            $enabled = Invoke-RestMethod @startupArgs -Body '{"enabled":true}'
+            if ($enabled.startup.enabled -ne $true) { throw 'Anmeldestart wurde nicht registriert' }
+            $writtenEntry = Get-PreisradarRunEntry
+            if ($writtenEntry -notmatch '^"([^"]+)" --background$') { throw 'Ungültiger Windows-Anmeldebefehl' }
+            $stable = $Matches[1]
+            $startupFolder = [IO.Path]::GetFullPath((Join-Path $env:PREISRADAR_DATA_DIR 'Autostart')) + [IO.Path]::DirectorySeparatorChar
+            if (-not ([IO.Path]::GetFullPath($stable)).StartsWith($startupFolder, [StringComparison]::OrdinalIgnoreCase)) {
+              throw 'Der Anmeldebefehl verweist nicht auf die dauerhafte Kopie'
+            }
+            if ((Get-FileHash $stable -Algorithm SHA256).Hash -ne $release.sha256) { throw 'Autostartkopie beschädigt' }
+            foreach ($flag in @('--no-browser', '--background')) {
+              $program = if ($flag -eq '--background') { $stable } else { $exe }
+              $child = Start-Process -FilePath $program -ArgumentList $flag -PassThru
+              if (!$child.WaitForExit(30000) -or $child.ExitCode -ne 0) { throw 'Zweiter Start fehlgeschlagen' }
+            }
+            $appWindows = Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" |
+              Where-Object { $_.CommandLine -like "*--app=$base/*" }
+            if ($appWindows) { throw 'Ein stiller Start hat ein Edge-Appfenster geöffnet' }
             $current = Get-Content $sessionPath -Raw | ConvertFrom-Json
-            if ($current.port -ne $session.port) { throw 'Instanz wurde nicht wiederverwendet' }
-            Write-Output "Windows-Start, Oberfläche, ASIN-Speicherung und erneuter Start von $($release.version) erfolgreich."
+            if ($current.port -ne $session.port -or $current.token -ne $session.token) { throw 'Instanz wurde nicht wiederverwendet' }
+            $disabled = Invoke-RestMethod @startupArgs -Body '{"enabled":false}'
+            if ($disabled.startup.enabled -ne $false -or (Get-PreisradarRunEntry)) { throw 'Anmeldeeintrag blieb aktiv' }
+            $monitor = (Invoke-RestMethod "$base/api/state" -WebSession $browser).monitor
+            if ($monitor.enabled -ne $false) { throw 'Anmeldestart hat die Dauerprüfung unerwartet aktiviert' }
+            taskkill.exe /PID $first.Id /T /F | Out-Null
+            if (!$first.WaitForExit(20000)) { throw 'Erster Testprozess läuft weiter' }
+            Remove-Item -LiteralPath $sessionPath -ErrorAction SilentlyContinue
+            Remove-Item Env:\PREISRADAR_DATA_DIR
+            $child = Start-Process $stable -ArgumentList '--background' -PassThru
+            if (!$child.WaitForExit(30000) -or $child.ExitCode -ne 0 -or (Test-Path $sessionPath)) {
+              throw 'Deaktivierte Dauerprüfung startete beim Windows-Anmeldestart erneut'
+            }
+            Write-Output "Version $($release.version): EXE und Oberfläche gestartet, ASIN gespeichert, Autostart registriert und entfernt, zweiter Start und deaktivierte Dauerprüfung geprüft."
           } finally {
+            if ($child -and !$child.HasExited) { taskkill.exe /PID $child.Id /T /F | Out-Null }
             if (!$first.HasExited) { taskkill.exe /PID $first.Id /T /F | Out-Null }
+            if ($writtenEntry -and (Get-PreisradarRunEntry) -eq $writtenEntry) {
+              Remove-ItemProperty -Path $runKey -Name $entryName -ErrorAction SilentlyContinue
+            }
           }
