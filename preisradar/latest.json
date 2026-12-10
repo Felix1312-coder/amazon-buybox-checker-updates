@@ -1,7 +1,7 @@
 {
   "app_id": "de.beurer.preisradar",
   "schema": 1,
-  "version": "1.0.0",
-  "sha256": "039d99976b5fd9906cc645f3f47eed939290507b51e5e9567a81ea5cd80036ad",
-  "size": 9796468
+  "version": "1.0.1",
+  "sha256": "a03e9df7539115a025cc21d63b3a171a114e86a09b89c33325e75d48990d8c14",
+  "size": 9832764
 }
