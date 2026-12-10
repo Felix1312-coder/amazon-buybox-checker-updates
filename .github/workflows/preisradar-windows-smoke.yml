@@ -1,0 +1,52 @@
+name: Preisradar · Windows EXE prüfen
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'preisradar/*/Beurer-Preisradar.exe'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: preisradar
+      - name: EXE prüfen, zweimal starten und lokale Oberfläche testen
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $release = Get-Content 'preisradar/latest.json' -Raw | ConvertFrom-Json
+          if ($release.version -notmatch '^\d+\.\d+\.\d+$') { throw 'Ungültige Version' }
+          $exe = (Resolve-Path "preisradar/$($release.version)/Beurer-Preisradar.exe").Path
+          if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne $release.sha256) { throw 'Prüfsumme falsch' }
+          if ((Get-Item $exe).Length -ne $release.size) { throw 'Dateigröße falsch' }
+          $env:PREISRADAR_DATA_DIR = Join-Path $env:RUNNER_TEMP "preisradar-$env:GITHUB_RUN_ID"
+          $first = Start-Process $exe -ArgumentList '--no-browser' -PassThru
+          try {
+            $sessionPath = Join-Path $env:PREISRADAR_DATA_DIR 'session.json'
+            for ($n = 0; $n -lt 100 -and !(Test-Path $sessionPath); $n++) {
+              if ($first.HasExited) { throw "EXE vorzeitig beendet mit $($first.ExitCode)" }
+              Start-Sleep -Milliseconds 300
+            }
+            $session = Get-Content $sessionPath -Raw | ConvertFrom-Json
+            $base = "http://127.0.0.1:$($session.port)"
+            $browser = [Microsoft.PowerShell.Commands.WebRequestSession]::new()
+            $page = Invoke-WebRequest "$base/start/$($session.token)" -WebSession $browser
+            if ($page.StatusCode -ne 200 -or $page.Content -notmatch 'Preisradar') { throw 'Startseite fehlt' }
+            $state = Invoke-RestMethod "$base/api/state" -WebSession $browser
+            if ($state.version -ne $release.version) { throw 'Falsche App-Version' }
+            $args2 = @{ Uri = "$base/api/asins"; Method='Post'; ContentType='application/json'; WebSession=$browser; Body='{"asins":["B00Z59QHVM"]}' }
+            $saved = Invoke-RestMethod @args2
+            if ($saved.asins[0] -ne 'B00Z59QHVM') { throw 'Speichern fehlgeschlagen' }
+            $again = Start-Process $exe -ArgumentList '--no-browser' -PassThru
+            if (!$again.WaitForExit(20000) -or $again.ExitCode -ne 0) { throw 'Zweiter Start fehlgeschlagen' }
+            $current = Get-Content $sessionPath -Raw | ConvertFrom-Json
+            if ($current.port -ne $session.port) { throw 'Instanz wurde nicht wiederverwendet' }
+            Write-Output "Windows-Start, Oberfläche, ASIN-Speicherung und erneuter Start von $($release.version) erfolgreich."
+          } finally {
+            if (!$first.HasExited) { taskkill.exe /PID $first.Id /T /F | Out-Null }
+          }
